@@ -15,6 +15,14 @@ bindkey -M viins '^?' backward-delete-char
 bindkey -M viins '^H' backward-delete-char
 bindkey -M viins '^W' backward-kill-word
 bindkey -M viins '^U' backward-kill-line
+# Option/Alt+arrows: move by word (Ghostty sends Alt-b / Alt-f, other terminals the CSI form)
+for _km in viins vicmd; do
+  bindkey -M $_km '^[b' backward-word
+  bindkey -M $_km '^[f' forward-word
+  bindkey -M $_km '^[[1;3D' backward-word
+  bindkey -M $_km '^[[1;3C' forward-word
+done
+unset _km
 
 # Beam cursor in insert mode, block in normal mode (DECSCUSR; Ghostty keeps these, see
 # cursor-style-blink in ghostty/config)

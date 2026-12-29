@@ -120,24 +120,27 @@ Ghostty, tmux, and related terminal applications use the Nord theme.
 
 ## tmux behavior
 
-Common actions are prefix-less Alt bindings (the prefix is `Alt-f`). On macOS, Ghostty maps
+Common actions are prefix-less Alt bindings (the prefix is `Alt-a`). On macOS, Ghostty maps
 Command keys to the relevant Alt chords; on Linux use Alt directly.
 
 - `Ctrl-h/j/k/l`: focus panes, including Neovim splits through `smart-splits.nvim`.
 - `Alt-Shift-h/j/k/l`: swap a pane with its neighbour; `Alt--` and `Alt-|`: split below/beside.
-- `Alt-b`, `Alt-<`, `Alt->`: move a pane to a new, previous, or next tab.
-- `Alt-t`: new tab; `Alt-w`: close pane; `Alt-z`: zoom;
+- `Alt-<`, `Alt->`: move a pane to the previous or next tab; `Alt-a !`: to a new tab.
+- `Alt-b` and `Alt-f` stay unbound: Option+Left/Right send them, to move by word.
+- `Alt-t`: new tab; `Alt-w`: close pane (asks unless it runs a shell); `Alt-z`: zoom;
   `Alt-Space`: cycle layout.
 - `Alt-1..9`: go to a tab; `Alt-p`/`Alt-n`: move a tab left/right.
 - `Alt-j`: show/hide a scratch shell popup; `Alt-k`: show/hide a k9s popup. Both keep
   running while hidden, as hidden `_scratch`/`_k9s` sessions.
 - `Alt-o`: project picker; `Alt-s`: session switcher; `Alt-v`: copy mode;
-  `Alt-f`: prefix mode; `Alt-?`: cheatsheet.
+  `Alt-a`: prefix mode; `Alt-?`: cheatsheet.
 - `F12`: pass keys through to nested tmux (for example over SSH); press it
   again to return.
 
-`Alt-f r` reloads `tmux.conf` into the running server. tmux-continuum saves sessions every
-15 minutes and restores them when the server starts. The `zr` alias kills the main session.
+`Alt-a r` reloads `tmux.conf` into the running server. tmux-continuum saves sessions every
+15 minutes and restores them when the server starts. Claude Code tabs reopen their own chat
+(`resurrect-claude.py`). A yellow tab rang the bell: Claude needs you (Claude setting
+`preferredNotifChannel: terminal_bell`). The `zr` alias kills the main session.
 
 ## Privacy and security
 

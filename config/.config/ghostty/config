@@ -94,5 +94,10 @@ keybind = alt+8=text:\x1b[19;3~
 keybind = alt+digit_9=text:\x1b[20;3~
 keybind = alt+9=text:\x1b[20;3~
 
+# Paste text as usual, then send Alt-F12 so tmux can paste a clipboard image (paste-image.sh).
+# performable: keeps the Edit > Paste menu shortcut from handling the key first.
+keybind = performable:cmd+v=paste_from_clipboard
+keybind = chain=text:\x1b[24;3~
+
 # Newline without submitting (Claude Code, etc.)
 keybind = shift+enter=text:\x1b\r

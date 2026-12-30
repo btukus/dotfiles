@@ -1,0 +1,362 @@
+#!/usr/bin/python3
+"""tmux-tabs: the docked tab sidebar (Alt-e, Cmd-b). tmux.conf puts one in every tab while it is
+on, and handles its clicks by reading the clicked line, so each row starts with its tab's number.
+With the focus in it (Ctrl-h): j/k or arrows move, Enter opens, Esc or q goes back.
+
+usage: tmux-tabs             draw the list (run by tmux.conf in the sidebar pane)
+       tmux-tabs open        add the sidebar to every tab, in the background
+       tmux-tabs close       close every sidebar
+       tmux-tabs redraw      redraw every sidebar, after the ones in view
+       tmux-tabs start       turn the sidebar on after a tmux start, once any restore is done
+       tmux-tabs restoring   before a tmux-resurrect restore: put the sidebars away
+       tmux-tabs restored    after it: close the shells it put where sidebars were, turn back on
+"""
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+
+WIDE, NARROW = 34, 4
+SLIDE = 0.18  # seconds
+TITLE = "tmux-tabs"  # pane title, by which `restored` recognizes sidebars in the save file
+BG = "41;46;57"  # a shade darker than the terminal
+# Each kind of row: color of its rounded block (BG: none), of the number, of the name, and weight
+QUIET = (BG, "97;110;136", "97;110;136", 22)
+TAB = (BG, "97;110;136", "192;200;214", 22)
+CURRENT = ("67;76;94", "136;192;208", "236;239;244", 1)
+BELL = ("235;203;139", "46;52;64", "46;52;64", 1)
+CURSOR = ("94;129;172", "236;239;244", "236;239;244", 1)
+# The bottom bar shortens Claude Code titles; here they get the full width. Its process is named
+# after a version number: keep that test in line with automatic-rename-format in tmux.conf.
+# Empty while the tab's own sidebar has the focus, which hides the pane the name comes from.
+NAME = ("#{?@sidebar,,#{?#{&&:#{automatic-rename},#{m/r:^[0-9]+[.][0-9]+[.][0-9]+$,"
+        "#{pane_current_command}}},#{s/^[^A-Za-z0-9]+ //:pane_title},#{window_name}}}")
+KEYS = re.compile(rb"\x1b\[<[0-9;]*[Mm]|\x1b[\[O][A-Za-z]|\x1b\[[0-9;]*[~A-Za-z]|.", re.S)
+
+
+def tmux(*args):
+    return subprocess.run(("tmux",) + args, capture_output=True, text=True).stdout.splitlines()
+
+
+def sidebars(field):
+    return sorted(set(tmux("list-panes", "-a", "-f", "#{@sidebar}", "-F", field)))
+
+
+def fit(cell, x, width):
+    """Move a layout cell to column x and give it another width; columns in it keep their share."""
+    cell["x"], cell["w"] = x, width
+    inner = cell.get("c", [])
+    if cell["t"] == "h":
+        shares = [column["w"] for column in inner]
+        if max(shares) - min(shares) <= 1:
+            shares = [1] * len(shares)  # an even split stays even, whatever got lost in rounding
+        room = width - len(shares) + 1
+        edges = [round(room * sum(shares[:i]) / sum(shares)) for i in range(len(shares) + 1)]
+        for i, column in enumerate(inner):
+            fit(column, x + edges[i] + i, max(edges[i + 1] - edges[i], 1))
+    else:
+        for row in inner:
+            fit(row, x, width)
+
+
+def leaves(cell):
+    return [leaf for inner in cell["c"] for leaf in leaves(inner)] if "c" in cell else [cell]
+
+
+def resizer(pane):
+    """Returns a function that resizes the sidebar, or closes it with width 0. tmux itself would give
+    or take the difference from the pane next to it only; this spreads it over all of them. Every
+    width is worked out from the layout at the start, so a slide adds up no rounding errors."""
+    state = tmux("display-message", "-p", "-t", pane,
+                 "#{window_id} #{window_zoomed_flag} #{window_layout}")
+    window, zoomed, start = state[0].split(" ", 2) if state else ("", "", "")
+
+    def resize(width):
+        if not state:
+            return
+        plain = (("resize-pane", "-t", pane, "-x", str(width)) if width
+                 else ("kill-pane", "-t", pane))
+        try:
+            layout = json.loads(start)  # since tmux 3.8; older ones get the plain way
+            root = layout["L"]
+            bar, content = root["c"][0], root["c"][1:]
+            if root["t"] != "h" or bar.get("I") != pane:
+                raise ValueError("the sidebar is not the left column")
+            total, x = root["w"], width + 1 if width else 0
+            content = content[0] if len(content) == 1 else dict(root, c=content)
+            fit(content, x, total - x)
+            if width:
+                bar["w"] = width
+                root["c"] = [bar] + (content["c"] if content["t"] == "h" else [content])
+            else:
+                layout["L"] = content
+                for leaf in leaves(content):
+                    leaf["i"] -= 1
+        except (ValueError, KeyError, IndexError, TypeError):
+            tmux(*plain)
+            return
+        # One tmux call, so programs see a single resize
+        tmux(*(() if width else plain + (";",)), "select-layout", "-t", window, json.dumps(layout),
+             *((";", "resize-pane", "-Z", "-t", window) if zoomed == "1" else ()))
+
+    return resize
+
+
+def set_width(pane, width):
+    resizer(pane)(width)
+
+
+class Sidebar:
+    def __init__(self, pane):
+        self.pane = pane
+        self.cursor = None   # window id under the keyboard cursor, "+" for new tab; None: no focus
+        self.targets = []    # what the cursor can be on, in order
+        self.names = {}
+        self.drawn = None
+        self.narrow = None   # folded or not, as last shown
+
+    def update(self):
+        """Redraw if needed. Returns whether the tab is on screen, None once it has no other pane."""
+        state = tmux("display-message", "-p", "-t", self.pane,
+                     "#{window_id} #{window_panes} #{window_active_clients} #{pane_width} "
+                     "#{pane_height} #{window_zoomed_flag} 0#{@tabs_narrow} #{pane_active} 0#{@tabs_on}")
+        if not state:
+            return None
+        window, panes, clients, width, height, zoomed, narrow, active, on = state[0].split()
+        if panes == "1":
+            return None
+        if active == "1" and clients == "0":  # left by a click: come back to the content next time
+            tmux("select-pane", "-R", "-t", self.pane)
+            active = "0"
+        width, height, narrow = int(width), int(height), narrow != "0"
+        want = 0 if on == "0" else NARROW if narrow else WIDE
+        # Slide when it is opened, folded or closed in view; just correct the width otherwise
+        slide = clients != "0" and zoomed == "0" and (not want or narrow != self.narrow)
+        self.narrow = narrow
+
+        tabs = []
+        fields = "#{window_index}\t#{window_id}\t#{window_bell_flag}\t#{window_name}\t" + NAME
+        for line in tmux("list-windows", "-t", self.pane, "-F", fields):
+            index, wid, bell, short, name = line.split("\t", 4)
+            self.names[wid] = name = name or self.names.get(wid, short)
+            tabs.append((index, wid, bell == "1", name))
+        if window not in [tab[1] for tab in tabs]:  # closed or moved just now: look again
+            return True
+        self.targets = [tab[1] for tab in tabs] + ["+"]
+        if active == "0":
+            self.cursor = None
+        elif self.cursor not in self.targets:
+            self.cursor = window
+        if width != want and zoomed == "0":
+            if slide:
+                self.slide(width, want, lambda at: self.render(tabs, window, at, height, narrow))
+            if not want and tmux("show-options", "-gqv", "@tabs_on"):
+                return self.update()  # opened again while it slid out
+            set_width(self.pane, want)
+            if not want:
+                return None
+            width = want
+        self.render(tabs, window, width, height, narrow)
+        return clients != "0"
+
+    def slide(self, start, end, render):
+        """Slow down towards the end. Goes by the clock, so a busy machine only skips steps."""
+        resize = resizer(self.pane)
+        began, width = time.monotonic(), start
+        while True:
+            passed = (time.monotonic() - began) / SLIDE
+            if passed >= 1:
+                return
+            step = max(round(start + (end - start) * (1 - (1 - passed) ** 3)), 1)
+            if step != width:
+                width = step
+                resize(width)
+                render(width)
+            time.sleep(0.012)
+
+    def render(self, tabs, window, width, height, narrow):
+        space = max(height - 4, 1)  # minus: header, blank line, new tab and the blank line above it
+        gaps = len(tabs) * 2 - 1 <= space
+        shown = (space + 1) // 2 if gaps else space
+        focus = self.targets.index(self.cursor or window)
+        first = min(max(focus - shown + 1, 0), max(len(tabs) - shown, 0))
+
+        lines = [self.row("»" if narrow else "", "" if narrow else "«", QUIET, width), ""]
+        for index, wid, bell, name in tabs[first:first + shown]:
+            look = (CURSOR if wid == self.cursor else CURRENT if wid == window
+                    else BELL if bell else TAB)
+            lines.append(self.row(index, "" if narrow else name, look, width))
+            if gaps:  # the number again, invisible: a click just below a tab still opens it
+                lines.append(self.row(index, "", (BG, BG, BG, 22), width))
+        if not gaps:
+            lines.append("")
+        lines.append(self.row("+", "" if narrow else "new tab",
+                              CURSOR if self.cursor == "+" else QUIET, width))
+        clear = f"\033[0;48;2;{BG}m"
+        lines += [""] * (height - len(lines))
+        # Clear before drawing: a full row leaves the cursor on its last cell, which K would wipe
+        text = "".join(f"\033[{i};1H{clear}\033[K{line}" for i, line in enumerate(lines[:height], 1))
+        frame = f"\033[?2026h{text}\033[?2026l"
+        if (frame, width, height) != self.drawn:
+            self.drawn = (frame, width, height)
+            sys.stdout.write(frame)
+            sys.stdout.flush()
+
+    @staticmethod
+    def row(number, name, look, width):
+        """A row as a rounded block: end cap, number, name, end cap (caps are Powerline glyphs)."""
+        block, number_color, name_color, weight = look
+        room = WIDE - 6
+        if width < NARROW:  # sliding in or out
+            return ""
+        if width > NARROW:
+            name = name if len(name) <= room else name[:room - 1] + "…"
+            name = f"  {name:<{room}}"[:width - NARROW]  # cut off while sliding, not reflowed
+        left, right = ("\ue0b6", "\ue0b4") if block != BG else (" ", " ")
+        cap = f"\033[22;48;2;{BG};38;2;{block}m"
+        return (f"{cap}{left}\033[{weight};48;2;{block};38;2;{number_color}m{number:>2}"
+                f"\033[38;2;{name_color}m{name}{cap}{right}")
+
+    def key(self, key):
+        if self.cursor is None:
+            return
+        at = self.targets.index(self.cursor)
+        last = len(self.targets) - 1
+        if key in (b"j", b"\x1b[B", b"\x1bOB"):
+            self.cursor = self.targets[min(at + 1, last)]
+        elif key in (b"k", b"\x1b[A", b"\x1bOA"):
+            self.cursor = self.targets[max(at - 1, 0)]
+        elif key == b"g":
+            self.cursor = self.targets[0]
+        elif key == b"G":
+            self.cursor = self.targets[max(last - 1, 0)]
+        elif key in (b"\r", b"\n", b"\x1b", b"q"):
+            target, self.cursor = self.cursor, None
+            tmux("select-pane", "-R", "-t", self.pane)
+            if key in (b"\r", b"\n"):
+                self.open(target)
+
+    def open(self, target):
+        # Two terminals can show the same tabs: switch the one that was used last
+        here = "".join(tmux("display-message", "-p", "-t", self.pane, "#{window_id}"))
+        clients = [line.split() for line in tmux(
+            "list-clients", "-F", "#{window_id} #{client_activity} #{session_id}")]
+        sessions = [(int(when), session) for wid, when, session in clients if wid == here]
+        if not sessions:
+            return
+        session = max(sessions)[1]
+        if target == "+":
+            path = tmux("display-message", "-p", "-t", here, "#{pane_current_path}")[0]
+            tmux("new-window", "-t", f"{session}:", "-c", path)
+        else:
+            tmux("select-window", "-t", f"{session}:{target}")
+
+    def run(self):
+        wake, wake_write = os.pipe()
+        os.set_blocking(wake, False)
+        os.set_blocking(wake_write, False)
+        signal.set_wakeup_fd(wake_write, warn_on_full_buffer=False)
+        # WINCH doubles as "redraw now": unlike USR1 it is harmless before this line has run
+        signal.signal(signal.SIGWINCH, lambda *_: None)
+        tty.setraw(0, termios.TCSANOW)
+        # Alternate screen, because tmux rewraps the normal one on every resize, which makes the rows
+        # jump. No cursor, no wrapping, report focus; mouse reports only keep the wheel out of copy mode
+        sys.stdout.write(f"\033[?1049h\033]2;{TITLE}\033\\\033[?25l\033[?7l\033[?1004h\033[?1000h\033[?1006h")
+        while True:
+            visible = self.update()
+            if visible is None:
+                return
+            # Off screen there is nothing to update: tmux.conf sends WINCH when the tab is visited
+            ready = select.select([0, wake], [], [], 1 if visible else None)[0]
+            if wake in ready:
+                os.read(wake, 4096)
+            if 0 in ready:
+                data = os.read(0, 4096)
+                if not data:
+                    return
+                for key in KEYS.findall(data):
+                    self.key(key)
+
+
+def set_all(on, slide=True):
+    """Add or close the sidebar everywhere. The tabs in view slide by themselves first; the others
+    follow, spread out a little because every program that gets resized redraws. Stops if the
+    sidebar is toggled again meanwhile."""
+    if slide:
+        time.sleep(SLIDE * 2)
+    windows = tmux("list-windows", "-a", "-F", "#{?window_active_clients,1,0} #{window_id}")
+    for window in dict.fromkeys(line.split()[1] for line in sorted(windows)):
+        if bool(tmux("show-options", "-gqv", "@tabs_on")) != on:
+            return
+        if on:
+            tmux("run-shell", "-C", "-t", window, "#{E:@tabs_show}")
+        else:
+            for pane in tmux("list-panes", "-t", window, "-f", "#{@sidebar}", "-F", "#{pane_id}"):
+                set_width(pane, 0)
+        time.sleep(0.03)
+
+
+def turn_on():
+    tmux("run-shell", "-C", "#{@tabs_open}")
+
+
+def start():
+    time.sleep(3)  # tmux-continuum starts its restore after one second
+    while subprocess.run(["pgrep", "-f", "tmux-resurrect/scripts/restore.sh"],
+                         stdout=subprocess.DEVNULL).returncode == 0:
+        time.sleep(1)
+    if not tmux("show-options", "-gqv", "@tabs_on"):
+        turn_on()
+
+
+def restoring():
+    tmux("set-option", "-gu", "@tabs_on")
+    set_all(False, slide=False)
+    # Restoring by hand leaves existing panes alone, and so must restored()
+    tmux("set-option", "-g", "@tabs_before", " ".join(tmux("list-panes", "-a", "-F", "#{pane_id}")))
+    for line in tmux("list-windows", "-a", "-F", "#{window_id} #{window_layout}"):
+        window, layout = line.split(" ", 1)
+        tmux("set-option", "-w", "-t", window, "@tabs_layout", layout)
+
+
+def restored():
+    before = " ".join(tmux("show-options", "-gqv", "@tabs_before")).split()
+    folder = (tmux("show-options", "-gqv", "@resurrect-dir")
+              or [os.path.join(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"),
+                               "tmux/resurrect")])[0]
+    leftover = []
+    for line in Path(folder, "last").read_text().split("\n"):
+        col = line.split("\t")
+        if col[0] == "pane" and col[6] == TITLE:
+            # The first pane the restore added: the sidebar's own place in a new tab. In a tab that
+            # was still open everything sits one place further, so there it is the surplus one.
+            panes = tmux("list-panes", "-t", f"={col[1]}:{col[2]}", "-F", "#{pane_id}")
+            leftover += [pane for pane in panes if pane not in before][:1]
+    for pane in leftover:
+        set_width(pane, 0)
+    # Tabs that were open and complete go back to the arrangement they had
+    for line in tmux("list-windows", "-a", "-F", "#{window_id} #{P:#{pane_id} }\t#{@tabs_layout}"):
+        (window, *panes), layout = line.split("\t")[0].split(), line.split("\t")[1]
+        if layout and all(pane in before for pane in panes):
+            tmux("select-layout", "-t", window, layout)
+    turn_on()
+
+
+command = sys.argv[1] if len(sys.argv) > 1 else ""
+if command in ("open", "close"):
+    set_all(command == "open")
+elif command == "redraw":
+    time.sleep(SLIDE * 2)  # the tabs in view go first
+    for pid in sidebars("#{pane_pid}"):
+        os.kill(int(pid), signal.SIGWINCH)
+elif command in ("start", "restoring", "restored"):
+    {"start": start, "restoring": restoring, "restored": restored}[command]()
+else:
+    Sidebar(os.environ["TMUX_PANE"]).run()

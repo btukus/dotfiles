@@ -4,11 +4,13 @@
          Alt-Shift-h/j/k/l   swap pane with its neighbour that way
          Alt--  / Alt-|      split below / beside              * Cmd-j / Cmd-k
          Alt-z               zoom pane (fullscreen)
-         Alt-w               close pane (asks if busy)         *
+         Alt-w               close pane (twice if an agent is busy)  *
          Alt-Space           cycle layout
 
  TABS    Alt-t               new tab in this pane's dir        *
          Alt-1..9            go to tab                         *
+         Alt-e               tab sidebar: open, then fold to numbers / unfold     * Cmd-b
+                             in it (Ctrl-h): j/k + Enter pick a tab, Esc back, Alt-w closes it
          Alt-p / Alt-n       move tab left / right             *
          Alt-< / Alt->       pane -> previous / next tab
 

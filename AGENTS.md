@@ -127,15 +127,19 @@ Command keys to the relevant Alt chords; on Linux use Alt directly.
 - `Alt-Shift-h/j/k/l`: swap a pane with its neighbour; `Alt--` and `Alt-|`: split below/beside.
 - `Alt-<`, `Alt->`: move a pane to the previous or next tab; `Alt-a !`: to a new tab.
 - `Alt-b` and `Alt-f` stay unbound: Option+Left/Right send them, to move by word.
-- `Alt-t`: new tab; `Alt-w`: close pane (asks unless it runs a shell); `Alt-z`: zoom;
+- `Alt-t`: new tab; `Alt-w`: close pane (press twice while Claude Code or Codex works in it); `Alt-z`: zoom;
   `Alt-Space`: cycle layout.
+- `Alt-e`: open a tab sidebar docked on the left, then fold it to tab numbers and back; `Alt-w` in it
+  closes it. It is a pane in every tab (`scripts/tmux-tabs`, pane option `@sidebar`), so
+  bindings that act on the current pane run `@tabs_leave` first.
 - `Alt-1..9`: go to a tab; `Alt-p`/`Alt-n`: move a tab left/right.
 - `Alt-j`: show/hide a scratch shell popup; `Alt-k`: show/hide a k9s popup. Both keep
   running while hidden, as hidden `_scratch`/`_k9s` sessions.
 - `Alt-o`: project picker; `Alt-s`: session switcher; `Alt-v`: copy mode;
   `Alt-a`: prefix mode; `Alt-?`: cheatsheet.
 - `F12`: pass keys through to nested tmux (for example over SSH); press it
-  again to return.
+  again to return. The status bar is off and shows only while locked, so `autosave.sh` runs
+  tmux-continuum's autosave, which normally depends on that bar.
 
 `Alt-a r` reloads `tmux.conf` into the running server. tmux-continuum saves sessions every
 15 minutes and restores them when the server starts. Claude Code tabs reopen their own chat

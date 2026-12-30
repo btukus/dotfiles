@@ -27,9 +27,8 @@ link-previews = false
 maximize = true
 macos-titlebar-style = hidden
 window-padding-x = 10
-# top,bottom: nothing under the tmux status bar
-window-padding-y = 10,0
-# Stretch edge cells' colors into the padding, so the tmux status bar runs to the window edges
+window-padding-y = 10
+# Stretch edge cells' colors into the padding, so the tmux tab sidebar runs to the window edges
 window-padding-color = extend-always
 # Left Option = Alt (tmux/zsh chords); right Option still types special characters (@ € | …)
 macos-option-as-alt = left
@@ -52,6 +51,7 @@ keybind = cmd+s=text:\x1bs
 keybind = cmd+p=text:\x1bp
 keybind = cmd+n=text:\x1bn
 keybind = cmd+f=text:\x1bv
+keybind = cmd+b=text:\x1be
 # Both the physical number keys (digit_N, which Ghostty binds to goto_tab by default) and the
 # typed character, so it works on any keyboard layout
 keybind = cmd+digit_1=text:\x1b1

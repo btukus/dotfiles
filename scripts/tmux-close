@@ -1,0 +1,77 @@
+#!/usr/bin/python3
+"""tmux-close <pane id> <client> (Alt-w, Cmd-w): close a pane at once, unless Claude Code or Codex
+is working in it. Then it takes a second press within a few seconds, like quitting Chrome.
+
+Claude Code keeps its status in ~/.claude/sessions/<pid>.json, a file internal to it: if that is
+missing or has no status, the chat counts as working. Codex has no such file, so this looks for
+its spinner in the pane title and its interrupt hint on the screen.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SESSIONS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+SECONDS = 3
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True).stdout
+
+
+def processes_below(root):
+    """[(pid, program name)] of a process and everything it started."""
+    children = {}
+    names = {}
+    for line in run("ps", "-axo", "pid=,ppid=,comm=").splitlines():
+        pid, parent, name = line.split(None, 2)
+        children.setdefault(parent, []).append(pid)
+        names[pid] = os.path.basename(name)
+    found, todo = [], [root]
+    while todo:
+        pid = todo.pop()
+        found.append((pid, names.get(pid, "")))
+        todo += children.get(pid, [])
+    return found
+
+
+def working_agent(pane, root, title):
+    for pid, name in processes_below(root):
+        file = SESSIONS / f"{pid}.json"
+        if name == "claude" or file.exists():
+            try:
+                status = json.loads(file.read_text()).get("status")
+            except (OSError, ValueError, AttributeError):
+                status = None
+            if status != "idle":
+                return "Claude"
+        elif name == "codex":
+            screen = run("tmux", "capture-pane", "-p", "-t", pane)
+            if re.match(r"[\u2801-\u28ff]", title) or re.search(r"\bto interrupt\b", screen):
+                return "Codex"
+    return None
+
+
+def main():
+    pane, client = sys.argv[1:3]
+    state = run("tmux", "display-message", "-p", "-t", pane,
+                "#{pane_pid}\t0#{@close_pressed}\t#{P:#{?@sidebar,,x}}\t#{pane_title}")
+    if not state:
+        return
+    root, pressed, others, title = state.rstrip("\n").split("\t", 3)
+    now = time.time()
+    if now - float(pressed) > SECONDS:
+        agent = working_agent(pane, root, title)
+        if agent:
+            run("tmux", "set-option", "-p", "-t", pane, "@close_pressed", f"{now:.2f}")
+            run("tmux", "display-message", "-c", client, "-d", str(SECONDS * 1000),
+                f" {agent} is still working. Press again to close.")
+            return
+    # The last pane takes the tab with it, rather than leaving the tab sidebar on its own
+    run("tmux", "kill-window" if others == "x" else "kill-pane", "-t", pane)
+
+
+main()

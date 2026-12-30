@@ -49,6 +49,15 @@ def sidebars(field):
     return sorted(set(tmux("list-panes", "-a", "-f", "#{@sidebar}", "-F", field)))
 
 
+def wake(pids):
+    """Have sidebars look at their tab again."""
+    for pid in pids:
+        try:
+            os.kill(int(pid), signal.SIGWINCH)
+        except ProcessLookupError:  # closed just now
+            pass
+
+
 def fit(cell, x, width):
     """Move a layout cell to column x and give it another width; columns in it keep their share."""
     cell["x"], cell["w"] = x, width
@@ -119,6 +128,7 @@ class Sidebar:
         self.cursor = None   # window id under the keyboard cursor, "+" for new tab; None: no focus
         self.targets = []    # what the cursor can be on, in order
         self.names = {}
+        self.tabs = None     # the list as last read
         self.drawn = None
         self.narrow = None   # folded or not, as last shown
 
@@ -149,6 +159,14 @@ class Sidebar:
             tabs.append((index, wid, bell == "1", name))
         if window not in [tab[1] for tab in tabs]:  # closed or moved just now: look again
             return True
+        if tabs != self.tabs:
+            self.tabs = tabs
+            # Which tab each number on screen stands for, for clicks (see tmux.conf)
+            rows = "".join(f" {index}={wid}" for index, wid, _, _ in tabs) + " "
+            tmux("set-option", "-p", "-t", self.pane, "@rows", rows)
+            if clients != "0":  # keep the hidden ones current, or a visit first shows an old list
+                pids = tmux("list-panes", "-s", "-t", self.pane, "-f", "#{@sidebar}", "-F", "#{pane_pid}")
+                wake(pid for pid in pids if int(pid) != os.getpid())
         self.targets = [tab[1] for tab in tabs] + ["+"]
         if active == "0":
             self.cursor = None
@@ -193,8 +211,8 @@ class Sidebar:
             look = (CURSOR if wid == self.cursor else CURRENT if wid == window
                     else BELL if bell else TAB)
             lines.append(self.row(index, "" if narrow else name, look, width))
-            if gaps:  # the number again, invisible: a click just below a tab still opens it
-                lines.append(self.row(index, "", (BG, BG, BG, 22), width))
+            if gaps:
+                lines.append("")
         if not gaps:
             lines.append("")
         lines.append(self.row("+", "" if narrow else "new tab",
@@ -259,10 +277,10 @@ class Sidebar:
             tmux("select-window", "-t", f"{session}:{target}")
 
     def run(self):
-        wake, wake_write = os.pipe()
-        os.set_blocking(wake, False)
-        os.set_blocking(wake_write, False)
-        signal.set_wakeup_fd(wake_write, warn_on_full_buffer=False)
+        woken, woken_write = os.pipe()
+        os.set_blocking(woken, False)
+        os.set_blocking(woken_write, False)
+        signal.set_wakeup_fd(woken_write, warn_on_full_buffer=False)
         # WINCH doubles as "redraw now": unlike USR1 it is harmless before this line has run
         signal.signal(signal.SIGWINCH, lambda *_: None)
         tty.setraw(0, termios.TCSANOW)
@@ -273,10 +291,11 @@ class Sidebar:
             visible = self.update()
             if visible is None:
                 return
-            # Off screen there is nothing to update: tmux.conf sends WINCH when the tab is visited
-            ready = select.select([0, wake], [], [], 1 if visible else None)[0]
-            if wake in ready:
-                os.read(wake, 4096)
+            # Off screen, wait for WINCH: from the sidebar in view when the list changes, and from
+            # tmux.conf when the tab is visited
+            ready = select.select([0, woken], [], [], 1 if visible else None)[0]
+            if woken in ready:
+                os.read(woken, 4096)
             if 0 in ready:
                 data = os.read(0, 4096)
                 if not data:
@@ -354,8 +373,7 @@ if command in ("open", "close"):
     set_all(command == "open")
 elif command == "redraw":
     time.sleep(SLIDE * 2)  # the tabs in view go first
-    for pid in sidebars("#{pane_pid}"):
-        os.kill(int(pid), signal.SIGWINCH)
+    wake(sidebars("#{pane_pid}"))
 elif command in ("start", "restoring", "restored"):
     {"start": start, "restoring": restoring, "restored": restored}[command]()
 else:

@@ -35,6 +35,9 @@ typeset -U fpath
   fi
 }
 
+# Bun registers its own completions, so it needs compinit first
+[[ -s $HOME/.bun/_bun ]] && source $HOME/.bun/_bun
+
 zstyle ':completion:*' matcher-list 'm:{a-z}={A-Za-z}' 'r:|[._-]=* r:|=*' 'l:|=* r:|=*'
 zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}
 zstyle ':completion:*' group-name ''
